@@ -18,6 +18,7 @@ from sentry.testutils.cases import APITestCase
 from sentry.testutils.helpers.features import with_feature
 from sentry.testutils.outbox import outbox_runner
 from sentry.viewer_context import Actor, ActorType, ViewerContext, encode_viewer_context
+from sentry.workflow_engine.types import DetectorType
 
 
 @override_settings(SEER_API_SHARED_SECRET="signed-system-workflow-integration-test")
@@ -397,6 +398,73 @@ class WorkflowStorageTest(APITestCase):
         )
         assert notebook.source_type == NotebookSourceType.MANUAL
         assert notebook.source_key is None
+
+    def _anomaly_run_as(self, account_id: int, detector_id: int) -> None:
+        self.checkpoint["execution_identity"] = {
+            "actor_type": "service_account",
+            "actor_id": account_id,
+            "organization_id": self.organization.id,
+        }
+        self.checkpoint["input"] = {"type": "anomaly", "detector_id": detector_id}
+
+    @with_feature("organizations:service-accounts")
+    def test_detector_anomaly_gets_a_detector_notebook(self) -> None:
+        account = self.create_service_account(
+            organization=self.organization, scope_list=["org:read"], all_projects=True
+        )
+        detector = self.create_detector(
+            project=self.project,
+            type=DetectorType.ANOMALY_DETECTION.value,
+            config={"service_account_id": account.id},
+        )
+        self._anomaly_run_as(account.id, detector.id)
+        response = self.client.post(self.url, self.payload, format="json", **self.system)
+        assert response.status_code == 200, response.data
+
+        binding = NotebookWorkflowRun.objects.get(run_id=self.run_id)
+        notebook = binding.notebook
+        request_id = self.checkpoint["request_id"]
+        assert notebook.source_type == NotebookSourceType.DETECTOR
+        assert notebook.source_key == f"detector:{detector.id}:{request_id}"
+        assert notebook.source_revision == 1
+        assert notebook.source == {
+            "type": "detector",
+            "ref": {"detectorId": str(detector.id), "occurrenceId": request_id},
+        }
+        assert notebook.created_by_service_account_id == account.id
+        assert notebook.title == default_notebook_title(NotebookSourceType.DETECTOR)
+        assert not binding.preserve_title
+
+    def test_anomaly_run_a_user_started_gets_a_manual_notebook(self) -> None:
+        detector = self.create_detector(
+            project=self.project, type=DetectorType.ANOMALY_DETECTION.value
+        )
+        self.checkpoint["input"] = {"type": "anomaly", "detector_id": detector.id}
+        response = self.client.post(self.url, self.payload, format="json", **self.system)
+        assert response.status_code == 200, response.data
+
+        notebook = NotebookWorkflowRun.objects.get(run_id=self.run_id).notebook
+        assert notebook.source_type == NotebookSourceType.MANUAL
+        assert notebook.source_key is None
+
+    @with_feature("organizations:service-accounts")
+    def test_detector_anomaly_goes_into_the_notebook_the_caller_picked(self) -> None:
+        account = self.create_service_account(
+            organization=self.organization, scope_list=["org:read"], all_projects=True
+        )
+        detector = self.create_detector(
+            project=self.project,
+            type=DetectorType.ANOMALY_DETECTION.value,
+            config={"service_account_id": account.id},
+        )
+        target = self.create_notebook(organization=self.organization, created_by=self.user)
+        self._anomaly_run_as(account.id, detector.id)
+        self.payload["destination"]["notebookId"] = target.id
+        response = self.client.post(self.url, self.payload, format="json", **self.system)
+        assert response.status_code == 200, response.data
+
+        assert NotebookWorkflowRun.objects.get(run_id=self.run_id).notebook_id == target.id
+        assert not Notebook.objects.filter(source_type=NotebookSourceType.DETECTOR).exists()
 
     def test_queue_time_activity_and_reporting_phases(self) -> None:
         self.checkpoint.update(status="pending", created_at="2025-01-01T00:00:00Z")

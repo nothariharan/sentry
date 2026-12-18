@@ -23,6 +23,11 @@ from sentry.investigations.tasks import enqueue_workflow_run_events
 from sentry.models.organization import Organization
 from sentry.notebooks.models import Notebook, NotebookSourceType, NotebookWorkflowRun
 from sentry.notebooks.services import NotebookSourceNotFound, NotebookValidationError
+from sentry.notebooks.services.notebooks import (
+    create_notebook,
+    default_notebook_title,
+    get_or_create_source_notebook,
+)
 from sentry.notebooks.services.workflow import open_workflow_notebook
 from sentry.viewer_context import ActorId, ActorType
 
@@ -245,6 +250,31 @@ def _breach_notebook(
     )
 
 
+def _detector_notebook(
+    organization: Organization, detector_id: int, run: WorkflowRun, project_ids: list[int]
+) -> tuple[Notebook, bool]:
+    source_key = f"{NotebookSourceType.DETECTOR}:{detector_id}:{run.request_id}"
+    return get_or_create_source_notebook(
+        organization=organization,
+        source_key=source_key,
+        create=lambda revision: create_notebook(
+            organization=organization,
+            created_by_id=run.user_id,
+            created_by_service_account_id=run.service_account_id,
+            title=default_notebook_title(NotebookSourceType.DETECTOR),
+            source_type=NotebookSourceType.DETECTOR,
+            source_key=source_key,
+            source={
+                "type": NotebookSourceType.DETECTOR,
+                "ref": {"detectorId": str(detector_id), "occurrenceId": str(run.request_id)},
+            },
+            source_revision=revision,
+            filters={},
+            project_ids=project_ids,
+        ),
+    )
+
+
 def run_owner(actor: ActorId) -> dict[str, int | None]:
     """The owner columns of a run started by a user or a service account."""
     if actor.type == ActorType.SERVICE_ACCOUNT:
@@ -306,14 +336,25 @@ def create_run(
                             raise StaleWorkflow("The notebook is no longer active.")
                         raise serializers.ValidationError("Unknown notebook.")
                 try:
-                    new_breach_notebook = False
+                    new_source_notebook = False
                     if source is not None:
-                        target, new_breach_notebook = _breach_notebook(
+                        target, new_source_notebook = _breach_notebook(
                             organization,
                             source,
                             checkpoint["input"]["detector_id"],
                             destination["projectIds"],
                             creator,
+                        )
+                    elif (
+                        target is None
+                        and checkpoint["input"].get("type") == "anomaly"
+                        and creator.type == ActorType.SERVICE_ACCOUNT
+                    ):
+                        target, new_source_notebook = _detector_notebook(
+                            organization,
+                            checkpoint["input"]["detector_id"],
+                            run,
+                            destination["projectIds"],
                         )
                     notebook = open_workflow_notebook(
                         organization,
@@ -322,7 +363,7 @@ def create_run(
                         previous_run_id=UUID(destination["previousRunId"])
                         if destination.get("previousRunId")
                         else None,
-                        generate_placeholder_title=new_breach_notebook
+                        generate_placeholder_title=new_source_notebook
                         or (
                             target is not None
                             and (
